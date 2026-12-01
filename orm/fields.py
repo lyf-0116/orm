@@ -169,6 +169,30 @@ class ForeignKey(ModelField):
                 self._target = self.to
         return self._target
 
+    @classmethod
+    def resolve_path(cls, model_cls, path):
+        """
+        Resolve a ``"related__field"`` style relationship path.
+
+        Walks the chain of :class:`ForeignKey` fields starting at
+        ``model_cls`` and returns a ``(fields, target_model)`` tuple,
+        where ``fields`` is the ordered list of relationship fields
+        traversed and ``target_model`` is the model reached at the end.
+        """
+        parts = path.split("__") if isinstance(path, str) else list(path)
+        relationship_fields = []
+        current_model = model_cls
+        for part in parts:
+            field = current_model.fields[part]
+            if not isinstance(field, cls):
+                raise ValueError(
+                    f"Path segment {part!r} on {current_model.__name__} "
+                    "is not a ForeignKey relationship."
+                )
+            relationship_fields.append(field)
+            current_model = field.target
+        return relationship_fields, current_model
+
     def get_validator(self, **kwargs) -> typesystem.Field:
         return self.ForeignKeyValidator(**kwargs)
 

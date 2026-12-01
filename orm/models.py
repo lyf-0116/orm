@@ -6,7 +6,7 @@ import typesystem
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from orm.exceptions import MultipleMatches, NoMatch
-from orm.fields import Date, DateTime, String, Text
+from orm.fields import Date, DateTime, ForeignKey, String, Text
 
 FILTER_OPERATORS = {
     "exact": "__eq__",
@@ -26,6 +26,142 @@ def _update_auto_now_fields(values, fields):
         if isinstance(value, (DateTime, Date)) and value.auto_now:
             values[key] = value.validator.get_default_value()
     return values
+
+
+class _RelatedNode:
+    """
+    A node in a resolved relationship path.
+
+    ``table`` is the table (or unique alias) used in the query's FROM
+    clause, and ``columns`` are the exact column objects selected for
+    the node. Keeping the same column objects for query construction and
+    row extraction allows aliased sibling relationships to be read back
+    independently.
+    """
+
+    def __init__(self, name, model_cls, field, table, parent=None):
+        self.name = name
+        self.model_cls = model_cls
+        self.field = field
+        self.table = table
+        self.parent = parent
+        self.children = {}
+        self.columns = list(table.columns)
+
+
+class _RowNode:
+    """
+    A scoped view of a join tree used to materialize one result row.
+    """
+
+    def __init__(self, model_cls, columns):
+        self.model_cls = model_cls
+        self.columns = columns
+        self.children = {}
+
+
+class _JoinPlan:
+    """
+    Resolves ``select_related`` paths into an accumulated join tree.
+
+    Shared path prefixes reuse the same node (and alias), while each
+    distinct relationship occurrence -- including sibling paths that
+    target the same table -- gets its own unique table alias. The plan
+    is the single source of truth for the aliased columns used both by
+    filter clauses and by the SELECT expression.
+    """
+
+    def __init__(self, model_cls):
+        self.model_cls = model_cls
+        self.root = _RelatedNode(
+            name=None,
+            model_cls=model_cls,
+            field=None,
+            table=model_cls.table,
+        )
+        self._used_alias_names = {model_cls.table.name}
+
+    def ensure_path(self, path):
+        """
+        Create (or reuse) the nodes for a ``__``-separated path and
+        return the ordered chain of nodes from the root to the leaf.
+        """
+        parts = path.split("__") if isinstance(path, str) else list(path)
+        chain = [self.root]
+        node = self.root
+        for index, part in enumerate(parts):
+            child = node.children.get(part)
+            if child is None:
+                relationship_fields, _ = ForeignKey.resolve_path(node.model_cls, [part])
+                field = relationship_fields[0]
+                target_model = field.target
+                alias_name = self._unique_alias_name(parts[: index + 1])
+                aliased_table = target_model.table.alias(alias_name)
+                child = _RelatedNode(
+                    name=part,
+                    model_cls=target_model,
+                    field=field,
+                    table=aliased_table,
+                    parent=node,
+                )
+                node.children[part] = child
+            node = child
+            chain.append(node)
+        return chain
+
+    def column_for_path(self, path, field_name):
+        """Return the selected column for ``field_name`` on a path leaf."""
+        chain = self.ensure_path(path)
+        return chain[-1].table.columns[field_name]
+
+    def build_from(self, paths):
+        """
+        Build the accumulated FROM clause for the given paths and return
+        ``(from_clause, ordered_nodes)`` where ``ordered_nodes`` is the
+        parent-first list of nodes whose columns should be selected.
+        """
+        ordered_nodes = [self.root]
+        seen_nodes = {id(self.root)}
+        for path in paths:
+            for node in self.ensure_path(path):
+                if id(node) not in seen_nodes:
+                    seen_nodes.add(id(node))
+                    ordered_nodes.append(node)
+
+        from_clause = ordered_nodes[0].table
+        for node in ordered_nodes[1:]:
+            parent_column = node.parent.table.columns[node.name]
+            target_column = node.table.columns[node.model_cls.pkname]
+            on_clause = parent_column == target_column
+            from_clause = sqlalchemy.sql.join(
+                from_clause, node.table, onclause=on_clause
+            )
+        return from_clause, ordered_nodes
+
+    def build_row_root(self, paths):
+        """Build a path-scoped column tree for ``Model._from_row``."""
+        row_root = _RowNode(self.model_cls, self.root.columns)
+        for path in paths:
+            parts = path.split("__") if isinstance(path, str) else list(path)
+            chain = self.ensure_path(parts)
+            row_parent = row_root
+            for part, plan_node in zip(parts, chain[1:]):
+                row_child = row_parent.children.get(part)
+                if row_child is None:
+                    row_child = _RowNode(plan_node.model_cls, plan_node.columns)
+                    row_parent.children[part] = row_child
+                row_parent = row_child
+        return row_root
+
+    def _unique_alias_name(self, path_parts):
+        base_name = "_".join(path_parts)
+        alias_name = base_name
+        suffix = 2
+        while alias_name in self._used_alias_names:
+            alias_name = f"{base_name}_{suffix}"
+            suffix += 1
+        self._used_alias_names.add(alias_name)
+        return alias_name
 
 
 class ModelRegistry:
@@ -112,13 +248,15 @@ class QuerySet:
         limit_count=None,
         offset=None,
         order_by=None,
+        join_plan=None,
     ):
         self.model_cls = model_cls
-        self.filter_clauses = [] if filter_clauses is None else filter_clauses
-        self._select_related = [] if select_related is None else select_related
+        self.filter_clauses = [] if filter_clauses is None else list(filter_clauses)
+        self._select_related = [] if select_related is None else list(select_related)
         self.limit_count = limit_count
         self.query_offset = offset
-        self._order_by = [] if order_by is None else order_by
+        self._order_by = [] if order_by is None else list(order_by)
+        self._join_plan = join_plan
 
     def __get__(self, instance, owner):
         return self.__class__(model_cls=owner)
@@ -140,20 +278,21 @@ class QuerySet:
     def pkname(self):
         return self.model_cls.pkname
 
-    def _build_select_expression(self):
-        tables = [self.table]
-        select_from = self.table
+    def _get_join_plan(self):
+        if self._join_plan is not None:
+            return self._join_plan
+        return _JoinPlan(self.model_cls)
 
-        for item in self._select_related:
-            model_cls = self.model_cls
-            select_from = self.table
-            for part in item.split("__"):
-                model_cls = model_cls.fields[part].target
-                table = model_cls.table
-                select_from = sqlalchemy.sql.join(select_from, table)
-                tables.append(table)
+    def _build_query(self):
+        plan = self._get_join_plan()
+        paths = [item.split("__") for item in self._select_related]
+        select_from, related_nodes = plan.build_from(paths)
 
-        expr = sqlalchemy.sql.select(tables)
+        select_columns = []
+        for node in related_nodes:
+            select_columns.extend(node.columns)
+
+        expr = sqlalchemy.sql.select(*select_columns)
         expr = expr.select_from(select_from)
 
         if self.filter_clauses:
@@ -173,6 +312,10 @@ class QuerySet:
         if self.query_offset:
             expr = expr.offset(self.query_offset)
 
+        return expr, plan
+
+    def _build_select_expression(self):
+        expr, _ = self._build_query()
         return expr
 
     def filter(
@@ -181,8 +324,15 @@ class QuerySet:
         **kwargs: typing.Any,
     ):
         if clause is not None:
-            self.filter_clauses.append(clause)
-            return self
+            return self.__class__(
+                model_cls=self.model_cls,
+                filter_clauses=[*self.filter_clauses, clause],
+                select_related=self._select_related,
+                limit_count=self.limit_count,
+                offset=self.query_offset,
+                order_by=self._order_by,
+                join_plan=self._join_plan,
+            )
         else:
             return self._filter_query(**kwargs)
 
@@ -192,15 +342,29 @@ class QuerySet:
         **kwargs: typing.Any,
     ):
         if clause is not None:
-            self.filter_clauses.append(clause)
-            return self
+            return self.__class__(
+                model_cls=self.model_cls,
+                filter_clauses=[*self.filter_clauses, clause],
+                select_related=self._select_related,
+                limit_count=self.limit_count,
+                offset=self.query_offset,
+                order_by=self._order_by,
+                join_plan=self._join_plan,
+            )
         else:
             return self._filter_query(_exclude=True, **kwargs)
 
     def _filter_query(self, _exclude: bool = False, **kwargs):
         clauses = []
-        filter_clauses = self.filter_clauses
+        # Always work on a private copy so deriving a queryset never mutates
+        # the clause list shared with the queryset it was derived from.
+        filter_clauses = list(self.filter_clauses)
         select_related = list(self._select_related)
+        plan = (
+            self._join_plan
+            if self._join_plan is not None
+            else _JoinPlan(self.model_cls)
+        )
 
         if kwargs.get("pk"):
             pk_name = self.model_cls.pkname
@@ -221,19 +385,17 @@ class QuerySet:
                     field_name = parts[-1]
                     related_parts = parts[:-1]
 
-                model_cls = self.model_cls
                 if related_parts:
                     # Add any implied select_related
                     related_str = "__".join(related_parts)
                     if related_str not in select_related:
                         select_related.append(related_str)
 
-                    # Walk the relationships to the actual model class
-                    # against which the comparison is being made.
-                    for part in related_parts:
-                        model_cls = model_cls.fields[part].target
-
-                column = model_cls.table.columns[field_name]
+                    # Resolve the column through the join plan so the clause
+                    # references the same aliased table as the SELECT.
+                    column = plan.column_for_path(related_parts, field_name)
+                else:
+                    column = self.table.columns[field_name]
 
             else:
                 op = "exact"
@@ -274,6 +436,7 @@ class QuerySet:
             limit_count=self.limit_count,
             offset=self.query_offset,
             order_by=self._order_by,
+            join_plan=plan,
         )
 
     def search(self, term: typing.Any):
@@ -313,6 +476,7 @@ class QuerySet:
             limit_count=self.limit_count,
             offset=self.query_offset,
             order_by=self._order_by,
+            join_plan=self._join_plan,
         )
 
     def order_by(self, *order_by):
@@ -323,6 +487,7 @@ class QuerySet:
             limit_count=self.limit_count,
             offset=self.query_offset,
             order_by=order_by,
+            join_plan=self._join_plan,
         )
 
     def select_related(self, related):
@@ -337,6 +502,7 @@ class QuerySet:
             limit_count=self.limit_count,
             offset=self.query_offset,
             order_by=self._order_by,
+            join_plan=self._join_plan,
         )
 
     async def exists(self) -> bool:
@@ -352,6 +518,7 @@ class QuerySet:
             limit_count=limit_count,
             offset=self.query_offset,
             order_by=self._order_by,
+            join_plan=self._join_plan,
         )
 
     def offset(self, offset: int):
@@ -362,6 +529,7 @@ class QuerySet:
             limit_count=self.limit_count,
             offset=offset,
             order_by=self._order_by,
+            join_plan=self._join_plan,
         )
 
     async def count(self) -> int:
@@ -373,10 +541,17 @@ class QuerySet:
         if kwargs:
             return await self.filter(**kwargs).all()
 
-        expr = self._build_select_expression()
+        expr, plan = self._build_query()
+        row_node = (
+            plan.build_row_root(self._select_related) if self._select_related else None
+        )
         rows = await self.database.fetch_all(expr)
         return [
-            self.model_cls._from_row(row, select_related=self._select_related)
+            self.model_cls._from_row(
+                row,
+                select_related=self._select_related,
+                row_node=row_node,
+            )
             for row in rows
         ]
 
@@ -384,14 +559,22 @@ class QuerySet:
         if kwargs:
             return await self.filter(**kwargs).get()
 
-        expr = self._build_select_expression().limit(2)
+        expr, plan = self._build_query()
+        expr = expr.limit(2)
+        row_node = (
+            plan.build_row_root(self._select_related) if self._select_related else None
+        )
         rows = await self.database.fetch_all(expr)
 
         if not rows:
             raise NoMatch()
         if len(rows) > 1:
             raise MultipleMatches()
-        return self.model_cls._from_row(rows[0], select_related=self._select_related)
+        return self.model_cls._from_row(
+            rows[0],
+            select_related=self._select_related,
+            row_node=row_node,
+        )
 
     async def first(self, **kwargs):
         if kwargs:
@@ -557,24 +740,44 @@ class Model(metaclass=ModelMeta):
             setattr(self, key, value)
 
     @classmethod
-    def _from_row(cls, row, select_related=[]):
+    def _from_row(cls, row, select_related=None, row_node=None):
         """
         Instantiate a model instance, given a database row.
+
+        When ``row_node`` is provided it carries the exact (possibly
+        aliased) column objects selected for each relationship level, so
+        values are located by column object rather than by column name.
         """
+        if select_related is None:
+            select_related = []
         item = {}
 
         # Instantiate any child instances first.
-        for related in select_related:
-            if "__" in related:
-                first_part, remainder = related.split("__", 1)
-                model_cls = cls.fields[first_part].target
-                item[first_part] = model_cls._from_row(row, select_related=[remainder])
-            else:
-                model_cls = cls.fields[related].target
-                item[related] = model_cls._from_row(row)
+        if row_node is not None:
+            for related_name, child_node in row_node.children.items():
+                item[related_name] = child_node.model_cls._from_row(
+                    row, row_node=child_node
+                )
+            columns = row_node.columns
+        else:
+            for related in select_related:
+                if "__" in related:
+                    first_part, remainder = related.split("__", 1)
+                    relationship_fields, _ = ForeignKey.resolve_path(cls, [first_part])
+                    field = relationship_fields[0]
+                    item[first_part] = field.target._from_row(
+                        row, select_related=[remainder]
+                    )
+                else:
+                    relationship_fields, target_model = ForeignKey.resolve_path(
+                        cls, [related]
+                    )
+                    item[related] = target_model._from_row(row)
 
-        # Pull out the regular column values.
-        for column in cls.table.columns:
+            # Pull out the regular column values.
+            columns = cls.table.columns
+
+        for column in columns:
             if column.name not in item:
                 item[column.name] = row[column]
 
