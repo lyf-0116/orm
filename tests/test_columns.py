@@ -159,3 +159,33 @@ async def test_bulk_create():
     assert products[1].data == {"foo": 456}
     assert products[1].value == 456.789
     assert products[1].status == StatusEnum.DRAFT
+
+
+async def test_bulk_create_with_sparse_rows():
+    await Product.objects.create(
+        data={"foo": 123}, value=123.456, status=StatusEnum.RELEASED
+    )
+    await Product.objects.bulk_create(
+        [
+            {"data": {"foo": 456}, "value": 456.789},
+            {"data": {"foo": 789}, "status": StatusEnum.RELEASED},
+        ]
+    )
+
+    products = await Product.objects.order_by("id").all()
+    assert len(products) == 3
+
+    assert products[0].value == 123.456
+    assert products[0].status == StatusEnum.RELEASED
+    assert products[0].description == ""
+    assert products[0].huge_number == 0
+
+    assert products[1].value == 456.789
+    assert products[1].status == StatusEnum.DRAFT
+    assert products[1].description == ""
+    assert products[1].huge_number == 0
+
+    assert products[2].value is None
+    assert products[2].status == StatusEnum.RELEASED
+    assert products[2].description == ""
+    assert products[2].huge_number == 0

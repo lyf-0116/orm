@@ -28,6 +28,25 @@ def _update_auto_now_fields(values, fields):
     return values
 
 
+def _get_values(fields, write_mode, **kwargs):
+    if write_mode == "update":
+        schema_fields = {
+            key: field.validator for key, field in fields.items() if key in kwargs
+        }
+    else:
+        schema_fields = {key: field.validator for key, field in fields.items()}
+
+    values = typesystem.Schema(fields=schema_fields).validate(kwargs)
+
+    if write_mode == "update":
+        return _update_auto_now_fields(values, fields)
+
+    for key, field in fields.items():
+        if field.validator.read_only and field.validator.has_default():
+            values[key] = field.validator.get_default_value()
+    return values
+
+
 class ModelRegistry:
     def __init__(self, database: databases.Database) -> None:
         self.database = database
@@ -402,15 +421,7 @@ class QuerySet:
             return rows[0]
 
     def _validate_kwargs(self, **kwargs):
-        fields = self.model_cls.fields
-        validator = typesystem.Schema(
-            fields={key: value.validator for key, value in fields.items()}
-        )
-        kwargs = validator.validate(kwargs)
-        for key, value in fields.items():
-            if value.validator.read_only and value.validator.has_default():
-                kwargs[key] = value.validator.get_default_value()
-        return kwargs
+        return _get_values(self.model_cls.fields, "create", **kwargs)
 
     async def create(self, **kwargs):
         kwargs = self._validate_kwargs(**kwargs)
@@ -427,8 +438,15 @@ class QuerySet:
     async def bulk_create(self, objs: typing.List[typing.Dict]) -> None:
         new_objs = [self._validate_kwargs(**obj) for obj in objs]
 
-        expr = self.table.insert().values(new_objs)
-        await self.database.execute(expr)
+        batches = {}
+        for obj in new_objs:
+            keys = tuple(sorted(obj))
+            batches.setdefault(keys, []).append(obj)
+
+        for keys, batch in batches.items():
+            values = [{key: obj[key] for key in keys} for obj in batch]
+            expr = self.table.insert().values(values)
+            await self.database.execute(expr)
 
     async def delete(self) -> None:
         expr = self.table.delete()
@@ -438,15 +456,7 @@ class QuerySet:
         await self.database.execute(expr)
 
     async def update(self, **kwargs) -> None:
-        fields = {
-            key: field.validator
-            for key, field in self.model_cls.fields.items()
-            if key in kwargs
-        }
-        validator = typesystem.Schema(fields=fields)
-        kwargs = _update_auto_now_fields(
-            validator.validate(kwargs), self.model_cls.fields
-        )
+        kwargs = _get_values(self.model_cls.fields, "update", **kwargs)
         expr = self.table.update().values(**kwargs)
 
         for filter_clause in self.filter_clauses:
@@ -525,11 +535,7 @@ class Model(metaclass=ModelMeta):
         return self.__class__.table
 
     async def update(self, **kwargs):
-        fields = {
-            key: field.validator for key, field in self.fields.items() if key in kwargs
-        }
-        validator = typesystem.Schema(fields=fields)
-        kwargs = _update_auto_now_fields(validator.validate(kwargs), self.fields)
+        kwargs = _get_values(self.fields, "update", **kwargs)
         pk_column = getattr(self.table.c, self.pkname)
         expr = self.table.update().values(**kwargs).where(pk_column == self.pk)
         await self.database.execute(expr)
